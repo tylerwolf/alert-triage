@@ -1,5 +1,6 @@
 """Tests for the Claude investigation loop and delta checks (investigation.py)."""
 
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -34,7 +35,7 @@ def notifier():
 def _patch_anthropic(monkeypatch, responses):
     fake = FakeAnthropic(responses)
     monkeypatch.setattr(
-        investigation_module.anthropic, "Anthropic", lambda api_key: fake
+        investigation_module.anthropic, "AsyncAnthropic", lambda api_key: fake
     )
     return fake
 
@@ -200,6 +201,38 @@ class TestInvestigate:
         assert "cache_control" not in first_results[-1]
         assert second_results[-1]["cache_control"] == {"type": "ephemeral"}
 
+    async def test_event_loop_stays_responsive_during_claude_call(
+        self, monkeypatch, settings, notifier, store
+    ):
+        """A slow Claude response must not freeze other requests (/health)."""
+        in_call = asyncio.Event()
+        release = asyncio.Event()
+
+        class SlowAnthropic:
+            def __init__(self) -> None:
+                self.messages = SimpleNamespace(create=self._create)
+
+            async def _create(self, **kwargs):
+                in_call.set()
+                await release.wait()
+                return fake_response([text_block("done")])
+
+        monkeypatch.setattr(
+            investigation_module.anthropic,
+            "AsyncAnthropic",
+            lambda api_key: SlowAnthropic(),
+        )
+        task = asyncio.create_task(
+            investigate(make_payload(), "abc12345", settings, "sys", notifier, store)
+        )
+        # Reaching these lines at all means the loop kept running while the
+        # investigation was parked inside the Claude call.
+        await asyncio.wait_for(in_call.wait(), timeout=1)
+        assert not task.done()
+        release.set()
+        await asyncio.wait_for(task, timeout=1)
+        assert notifier.kinds() == ["send"]
+
     async def test_api_failure_notifies_and_records_nothing(
         self, monkeypatch, settings, notifier, store
     ):
@@ -207,12 +240,12 @@ class TestInvestigate:
             def __init__(self) -> None:
                 self.messages = SimpleNamespace(create=self._create)
 
-            def _create(self, **kwargs):
+            async def _create(self, **kwargs):
                 raise RuntimeError("boom")
 
         monkeypatch.setattr(
             investigation_module.anthropic,
-            "Anthropic",
+            "AsyncAnthropic",
             lambda api_key: RaisingAnthropic(),
         )
         await investigate(make_payload(), "abc12345", settings, "sys", notifier, store)
@@ -239,12 +272,12 @@ class TestInvestigate:
             def __init__(self) -> None:
                 self.messages = SimpleNamespace(create=self._create)
 
-            def _create(self, **kwargs):
+            async def _create(self, **kwargs):
                 raise exc
 
         monkeypatch.setattr(
             investigation_module.anthropic,
-            "Anthropic",
+            "AsyncAnthropic",
             lambda api_key: RaisingAnthropic(),
         )
         await investigate(make_payload(), "abc12345", settings, "sys", notifier, store)

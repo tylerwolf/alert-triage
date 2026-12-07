@@ -86,7 +86,7 @@ def fake_response(
 
 
 class FakeAnthropic:
-    """Stands in for anthropic.Anthropic; pops scripted responses per call.
+    """Stands in for anthropic.AsyncAnthropic; pops scripted responses per call.
 
     Repeats the last scripted response once the list is exhausted, so
     max_iterations tests can script a single always-tool-using response.
@@ -97,7 +97,7 @@ class FakeAnthropic:
         self.calls: list[dict] = []
         self.messages = SimpleNamespace(create=self._create)
 
-    def _create(self, **kwargs) -> SimpleNamespace:
+    async def _create(self, **kwargs) -> SimpleNamespace:
         self.calls.append(kwargs)
         if len(self.responses) > 1:
             return self.responses.pop(0)

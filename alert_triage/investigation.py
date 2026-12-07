@@ -115,7 +115,10 @@ async def investigate(
             "the root cause and suggest remediation steps."
         )
 
-    client = anthropic.Anthropic(api_key=settings.anthropic_api_key)
+    # Async client: the sync one blocks the event loop for the whole of every
+    # Claude response, so /health, /incidents and incoming webhooks all hang
+    # while an investigation is thinking.
+    client = anthropic.AsyncAnthropic(api_key=settings.anthropic_api_key)
     messages = [{"role": "user", "content": user_message}]
     # Caching the system block also caches the TOOLS prefix ahead of it, so
     # iterations 2+ of the loop re-read tools + system at 10% of input price.
@@ -141,7 +144,7 @@ async def investigate(
     try:
         async with httpx.AsyncClient() as http:
             for _iteration in range(settings.max_iterations):
-                response = client.messages.create(
+                response = await client.messages.create(
                     model=settings.model,
                     max_tokens=settings.max_tokens,
                     system=system_blocks,
