@@ -41,7 +41,14 @@ class TestQueryLoki:
         result = await execute_tool(
             "query_loki", {"query": '{container="sonarr"}'}, http, settings
         )
-        assert result == "[container=sonarr] line one\n[container=sonarr] line two"
+        assert result.splitlines() == [
+            (
+                "2 lines from 1970-01-01T00:00:00Z to 1970-01-01T00:00:00Z "
+                "(UTC, oldest first)."
+            ),
+            "1970-01-01T00:00:00Z [container=sonarr] line one",
+            "1970-01-01T00:00:00Z [container=sonarr] line two",
+        ]
 
     @respx.mock
     @pytest.mark.parametrize(
@@ -81,16 +88,99 @@ class TestQueryLoki:
         assert result == "No log lines found for this query."
 
     @respx.mock
-    async def test_limit_caps_returned_lines(self, http, settings):
+    async def test_limit_keeps_newest_and_says_so(self, http, settings):
         respx.get("http://loki:3100/loki/api/v1/query_range").respond(
             json=_loki_result(
-                [{"stream": {"container": "a"}, "values": [["1", "l1"], ["2", "l2"]]}]
+                [{"stream": {"container": "a"}, "values": [["2", "l2"], ["1", "l1"]]}]
             )
         )
         result = await execute_tool(
             "query_loki", {"query": "{}", "limit": 1}, http, settings
         )
-        assert result == "[container=a] l1"
+        header, *lines = result.splitlines()
+        assert lines == ["1970-01-01T00:00:00Z [container=a] l2"]
+        assert "Limit of 1 reached" in header
+
+    @respx.mock
+    async def test_streams_merged_chronologically_with_utc_timestamps(
+        self, http, settings
+    ):
+        base = 1796457377 * 10**9  # 2026-12-05T07:56:17Z
+        # Loki returns each stream newest-first; streams are not interleaved.
+        respx.get("http://loki:3100/loki/api/v1/query_range").respond(
+            json=_loki_result(
+                [
+                    {
+                        "stream": {"container": "adguard"},
+                        "values": [
+                            [str(base + 30 * 10**9), "late"],
+                            [str(base), "early"],
+                        ],
+                    },
+                    {
+                        "stream": {"container": "minecraft"},
+                        "values": [[str(base + 15 * 10**9), "middle"]],
+                    },
+                ]
+            )
+        )
+        result = await execute_tool("query_loki", {"query": "{}"}, http, settings)
+        header, *lines = result.splitlines()
+        assert lines == [
+            "2026-12-05T07:56:17Z [container=adguard] early",
+            "2026-12-05T07:56:32Z [container=minecraft] middle",
+            "2026-12-05T07:56:47Z [container=adguard] late",
+        ]
+        assert "Limit of" not in header
+
+    @respx.mock
+    async def test_long_output_keeps_oldest_and_newest_lines(self, http, settings):
+        values = [[str(i), f"line-{i:03d} " + "x" * 500] for i in range(40, 0, -1)]
+        respx.get("http://loki:3100/loki/api/v1/query_range").respond(
+            json=_loki_result([{"stream": {"container": "a"}, "values": values}])
+        )
+        result = await execute_tool("query_loki", {"query": "{}"}, http, settings)
+        # Fits under the investigation loop's 4000-char cap, so nothing else
+        # is cut off after this.
+        assert len(result) < 4000
+        _header, *lines = result.splitlines()
+        assert "line-001" in lines[0]
+        assert "line-040" in lines[-1]
+        assert any("lines omitted here" in line for line in lines)
+        # Individual lines are capped too.
+        assert all(len(line) < 400 for line in lines)
+
+    @respx.mock
+    async def test_metric_query_uses_instant_endpoint(self, http, settings):
+        range_route = respx.get("http://loki:3100/loki/api/v1/query_range")
+        instant_route = respx.get("http://loki:3100/loki/api/v1/query").respond(
+            json={
+                "data": {
+                    "resultType": "vector",
+                    "result": [
+                        {"metric": {"upstream_type": "main"}, "value": [1, "42"]},
+                        {"metric": {"upstream_type": "bootstrap"}, "value": [1, "192"]},
+                    ],
+                }
+            }
+        )
+        query = 'sum by (upstream_type) (count_over_time({container="adguard"} [15m]))'
+        result = await execute_tool("query_loki", {"query": query}, http, settings)
+        assert result == (
+            '{"upstream_type":"main"} => 42\n{"upstream_type":"bootstrap"} => 192'
+        )
+        assert instant_route.called
+        assert not range_route.called
+
+    @respx.mock
+    async def test_metric_query_empty_result(self, http, settings):
+        respx.get("http://loki:3100/loki/api/v1/query").respond(
+            json={"data": {"resultType": "vector", "result": []}}
+        )
+        result = await execute_tool(
+            "query_loki", {"query": "sum(count_over_time({} [5m]))"}, http, settings
+        )
+        assert result == "No results for this query."
 
 
 class TestQueryPrometheus:
